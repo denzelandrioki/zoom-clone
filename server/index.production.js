@@ -1,3 +1,11 @@
+const path = require('path');
+const dotenv = require('dotenv');
+
+// Загружаем переменные окружения из server/.env (если файл есть)
+dotenv.config({ path: path.resolve(__dirname, '.env') });
+// Дополнительно пробуем подхватить общую .env из корня проекта
+dotenv.config();
+
 const express = require('express');
 const http = require('http');
 const socketIo = require('socket.io');
@@ -5,6 +13,10 @@ const cors = require('cors');
 const { v4: uuidv4, validate: validateUUID } = require('uuid');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
+const { validateRequest } = require('./middleware/validator');
+const { createRoomBodySchema, roomIdParamSchema } = require('./validators/rooms');
+const { schemas: socketSchemas, safeParse: safeParseSocketPayload } = require('./validators/socket');
+const db = require('./db');
 
 const app = express();
 const server = http.createServer(app);
@@ -58,15 +70,42 @@ const io = socketIo(server, {
   pingInterval: 25000
 });
 
-// Хранилище комнат и пользователей (в продакшене заменить на БД)
-const rooms = new Map();
+// Кэш активных комнат и участников (источник правды — БД)
+const activeRooms = new Map();
+
+const getRoomCache = (roomId) => activeRooms.get(roomId);
+
+const setRoomCache = (roomId, roomData = {}) => {
+  if (!activeRooms.has(roomId)) {
+    activeRooms.set(roomId, {
+      id: roomId,
+      participants: new Map(),
+      createdAt: roomData.createdAt || new Date(),
+      lastActivity: roomData.lastActivity || new Date()
+    });
+  }
+  return activeRooms.get(roomId);
+};
+
+const ensureRoomInCache = async (roomId) => {
+  let cachedRoom = getRoomCache(roomId);
+  if (cachedRoom) {
+    return cachedRoom;
+  }
+  const roomFromDb = await db.getRoomById(roomId);
+  if (!roomFromDb) {
+    return null;
+  }
+  cachedRoom = setRoomCache(roomId, { createdAt: new Date(roomFromDb.created_at) });
+  return cachedRoom;
+};
 
 // Очистка неактивных комнат
 setInterval(() => {
   const now = Date.now();
-  rooms.forEach((room, roomId) => {
+  activeRooms.forEach((room, roomId) => {
     if (now - room.createdAt.getTime() > ROOM_TIMEOUT_MS && room.participants.size === 0) {
-      rooms.delete(roomId);
+      activeRooms.delete(roomId);
       console.log(`Удалена неактивная комната: ${roomId}`);
     }
   });
@@ -78,13 +117,8 @@ const isValidUUID = (str) => {
 };
 
 // Валидация roomId
-const validateRoomId = (req, res, next) => {
-  const { roomId } = req.params;
-  if (!roomId || !isValidUUID(roomId)) {
-    return res.status(400).json({ error: 'Invalid room ID format' });
-  }
-  next();
-};
+const sanitizeMetadata = (metadata = {}) =>
+  JSON.parse(JSON.stringify(metadata));
 
 // Обработка ошибок
 const errorHandler = (err, req, res, next) => {
@@ -97,43 +131,60 @@ const errorHandler = (err, req, res, next) => {
 };
 
 // Health check endpoint
-app.get('/health', (req, res) => {
-  res.json({
-    status: 'ok',
-    timestamp: new Date().toISOString(),
-    rooms: rooms.size,
-    totalParticipants: Array.from(rooms.values())
-      .reduce((sum, room) => sum + room.participants.size, 0)
-  });
+app.get('/health', async (req, res, next) => {
+  try {
+    const dbStats = await db.getRoomsStats();
+    res.json({
+      status: 'ok',
+      timestamp: new Date().toISOString(),
+      roomsCache: activeRooms.size,
+      totalParticipants: Array.from(activeRooms.values())
+        .reduce((sum, room) => sum + room.participants.size, 0),
+      totalRooms: dbStats?.total_rooms ?? 0
+    });
+  } catch (error) {
+    next(error);
+  }
 });
 
 // API для создания комнаты
-app.post('/api/rooms', (req, res, next) => {
+app.post('/api/rooms', validateRequest({ body: createRoomBodySchema }), async (req, res, next) => {
   try {
     const roomId = uuidv4();
-    rooms.set(roomId, {
+    const metadata = sanitizeMetadata(req.body.metadata);
+
+    const room = await db.createRoom({
       id: roomId,
-      participants: new Map(),
-      createdAt: new Date(),
-      lastActivity: new Date()
+      metadata: Object.keys(metadata).length > 0 ? metadata : null
     });
-    res.json({ roomId });
+
+    setRoomCache(roomId, { createdAt: new Date(room.created_at) });
+
+    res.json({
+      roomId: room.id,
+      createdAt: room.created_at,
+      metadata: room.metadata
+    });
   } catch (error) {
     next(error);
   }
 });
 
 // API для получения информации о комнате
-app.get('/api/rooms/:roomId', validateRoomId, (req, res, next) => {
+app.get('/api/rooms/:roomId', validateRequest({ params: roomIdParamSchema }), async (req, res, next) => {
   try {
-    const room = rooms.get(req.params.roomId);
+    const room = await db.getRoomById(req.params.roomId);
     if (!room) {
       return res.status(404).json({ error: 'Room not found' });
     }
+    const cachedRoom = getRoomCache(room.id);
+    const participantCount = cachedRoom ? cachedRoom.participants.size : 0;
     res.json({
       id: room.id,
-      participantCount: room.participants.size,
-      createdAt: room.createdAt
+      participantCount,
+      createdAt: room.created_at,
+      endedAt: room.ended_at,
+      metadata: room.metadata || {}
     });
   } catch (error) {
     next(error);
@@ -145,31 +196,23 @@ io.on('connection', (socket) => {
   console.log('Пользователь подключен:', socket.id);
 
   // Присоединение к комнате
-  socket.on('join-room', (roomId, userId) => {
+  socket.on('join-room', async (roomId, userId) => {
     try {
-      // Валидация
-      if (!roomId || !isValidUUID(roomId)) {
-        socket.emit('error', { message: 'Invalid room ID' });
+      const payloadValidation = safeParseSocketPayload(socketSchemas.joinRoom, { roomId, userId });
+      if (!payloadValidation.success) {
+        socket.emit('error', { message: payloadValidation.message });
         return;
       }
 
-      if (!userId || typeof userId !== 'string' || userId.length > 100) {
-        socket.emit('error', { message: 'Invalid user ID' });
+      const roomFromCache = await ensureRoomInCache(roomId);
+      if (!roomFromCache) {
+        socket.emit('error', { message: 'Room not found' });
         return;
       }
 
       socket.join(roomId);
       
-      if (!rooms.has(roomId)) {
-        rooms.set(roomId, {
-          id: roomId,
-          participants: new Map(),
-          createdAt: new Date(),
-          lastActivity: new Date()
-        });
-      }
-      
-      const room = rooms.get(roomId);
+      const room = roomFromCache;
       
       // Проверка лимита участников
       if (room.participants.size >= MAX_PARTICIPANTS_PER_ROOM) {
@@ -201,11 +244,14 @@ io.on('connection', (socket) => {
   // Передача WebRTC offer
   socket.on('offer', (data) => {
     try {
-      if (!data || !data.target || !data.offer) {
+      const payloadValidation = safeParseSocketPayload(socketSchemas.offer, data);
+      if (!payloadValidation.success) {
+        socket.emit('error', { message: payloadValidation.message });
         return;
       }
-      socket.to(data.target).emit('offer', {
-        offer: data.offer,
+      const { target, offer } = payloadValidation.data;
+      socket.to(target).emit('offer', {
+        offer,
         sender: socket.id
       });
     } catch (error) {
@@ -216,11 +262,14 @@ io.on('connection', (socket) => {
   // Передача WebRTC answer
   socket.on('answer', (data) => {
     try {
-      if (!data || !data.target || !data.answer) {
+      const payloadValidation = safeParseSocketPayload(socketSchemas.answer, data);
+      if (!payloadValidation.success) {
+        socket.emit('error', { message: payloadValidation.message });
         return;
       }
-      socket.to(data.target).emit('answer', {
-        answer: data.answer,
+      const { target, answer } = payloadValidation.data;
+      socket.to(target).emit('answer', {
+        answer,
         sender: socket.id
       });
     } catch (error) {
@@ -231,11 +280,14 @@ io.on('connection', (socket) => {
   // Передача ICE кандидатов
   socket.on('ice-candidate', (data) => {
     try {
-      if (!data || !data.target || !data.candidate) {
+      const payloadValidation = safeParseSocketPayload(socketSchemas.ice, data);
+      if (!payloadValidation.success) {
+        socket.emit('error', { message: payloadValidation.message });
         return;
       }
-      socket.to(data.target).emit('ice-candidate', {
-        candidate: data.candidate,
+      const { target, candidate } = payloadValidation.data;
+      socket.to(target).emit('ice-candidate', {
+        candidate,
         sender: socket.id
       });
     } catch (error) {
@@ -248,8 +300,8 @@ io.on('connection', (socket) => {
     try {
       socket.leave(roomId);
       
-      if (rooms.has(roomId)) {
-        const room = rooms.get(roomId);
+      if (activeRooms.has(roomId)) {
+        const room = activeRooms.get(roomId);
         room.participants.delete(socket.id);
         room.lastActivity = new Date();
         
@@ -260,8 +312,8 @@ io.on('connection', (socket) => {
         if (room.participants.size === 0) {
           // Не удаляем сразу, даем время на переподключение
           setTimeout(() => {
-            if (rooms.has(roomId) && rooms.get(roomId).participants.size === 0) {
-              rooms.delete(roomId);
+            if (activeRooms.has(roomId) && activeRooms.get(roomId).participants.size === 0) {
+              activeRooms.delete(roomId);
             }
           }, 5000);
         }
@@ -283,7 +335,7 @@ io.on('connection', (socket) => {
     console.log('Пользователь отключен:', socket.id, 'Причина:', reason);
     
     // Удаляем пользователя из всех комнат
-    rooms.forEach((room, roomId) => {
+    activeRooms.forEach((room, roomId) => {
       if (room.participants.has(socket.id)) {
         room.participants.delete(socket.id);
         room.lastActivity = new Date();
@@ -291,8 +343,8 @@ io.on('connection', (socket) => {
         
         if (room.participants.size === 0) {
           setTimeout(() => {
-            if (rooms.has(roomId) && rooms.get(roomId).participants.size === 0) {
-              rooms.delete(roomId);
+            if (activeRooms.has(roomId) && activeRooms.get(roomId).participants.size === 0) {
+              activeRooms.delete(roomId);
             }
           }, 5000);
         }

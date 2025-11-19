@@ -12,24 +12,36 @@ npm install
 
 ## Шаг 2: Настройка переменных окружения
 
-Создайте файл `server/.env`:
+Скопируйте шаблон:
+
+```bash
+cp server/env.example server/.env
+```
+
+Обновите значения:
 
 ```bash
 # Режим работы
 NODE_ENV=production
-
-# Порт сервера
 PORT=5000
 
 # Разрешенные источники для CORS (через запятую)
 ALLOWED_ORIGINS=https://yourdomain.com,https://www.yourdomain.com
 
-# Ограничения
+# Ограничения комнат
 MAX_PARTICIPANTS_PER_ROOM=50
 ROOM_TIMEOUT_MS=3600000
+
+# PostgreSQL
+PGHOST=localhost
+PGPORT=5432
+PGDATABASE=vidconf_db
+PGUSER=vidconf
+PGPASSWORD="super-secure-password"
+PGSSL=false
 ```
 
-**Важно:** Замените `yourdomain.com` на ваш реальный домен!
+**Важно:** замените домены и доступ к БД на реальные. Если пароль содержит символы `#`, `!`, `%` и т.п., возьмите его в кавычки. Подробнее см. `DATABASE_SETUP.md`.
 
 ## Шаг 3: Сборка клиента
 

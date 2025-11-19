@@ -115,6 +115,7 @@ REACT_APP_SOCKET_URL=http://localhost:5000
 - **[PRODUCTION_SETUP.md](./PRODUCTION_SETUP.md)** - Быстрая настройка
 - **[PRODUCTION_CHECKLIST.md](./PRODUCTION_CHECKLIST.md)** - Полный чеклист для продакшена
 - **[DEPLOYMENT.md](./DEPLOYMENT.md)** - Детальное руководство по развертыванию
+- **[DATABASE_SETUP.md](./DATABASE_SETUP.md)** - Настройка PostgreSQL и миграций
 - **[HARDWARE_REQUIREMENTS.md](./HARDWARE_REQUIREMENTS.md)** - Требования к аппаратному обеспечению
 
 ### Быстрый старт для продакшена:
